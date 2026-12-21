@@ -1,0 +1,170 @@
+!pip install -q transformers datasets accelerate scikit-learn
+
+import os
+import re
+import shutil
+import joblib
+import torch
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import accuracy_score, classification_report
+from datasets import Dataset
+from transformers import (
+    AutoTokenizer,
+    AutoModelForSequenceClassification,
+    TrainingArguments,
+    Trainer,
+    DataCollatorWithPadding
+)
+
+# Підключення Google Диску (якщо файл лежить там)
+from google.colab import drive
+drive.mount('/content/drive')
+
+print("GPU доступний:", torch.cuda.is_available())
+if torch.cuda.is_available():
+    print("Відеокарта:", torch.cuda.get_device_name(0))
+DATASET_PATH = "/content/drive/MyDrive/textage_large.csv"
+
+df = pd.read_csv(DATASET_PATH)
+print(f"Завантажено рядків: {len(df)}, колонки: {list(df.columns)}")
+
+# 1. Автоматичне визначення текстової колонки
+text_col = next((c for c in ['clean_text', 'text', 'content', 'excerpt'] if c in df.columns), None)
+if text_col is None:
+    raise ValueError(f"Не знайдено текстову колонку серед: {df.columns}")
+
+# 2. Мінімальне очищення зі збереженням регістру та пунктуації (важливо для BERT)
+def clean_for_transformer(text):
+    text = str(text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+df['bert_text'] = df[text_col].apply(clean_for_transformer)
+df = df[df['bert_text'].str.len() > 20].copy()
+
+# 3. Формування цільової мітки period_label (1450-1499 ... 1900-1949)
+if 'period_label' in df.columns:
+    df['target'] = df['period_label'].astype(str)
+elif 'period' in df.columns:
+    df['target'] = df['period'].astype(str)
+else:
+    year_col = next((c for c in ['year', 'date', 'decade'] if c in df.columns), None)
+    if year_col is None:
+        raise ValueError(f"Не знайдено колонку року/періоду серед: {df.columns}")
+
+    def year_to_period(y):
+        y = int(y)
+        start = (y // 50) * 50
+        return f"{start}-{start + 49}"
+
+    df = df[(df[year_col] >= 1450) & (df[year_col] <= 1949)].copy()
+    df['target'] = df[year_col].apply(year_to_period)
+
+# Фільтрація тільки валідних 10 періодів
+valid_periods = [
+    "1450-1499", "1500-1549", "1550-1599", "1600-1649", "1650-1699",
+    "1700-1749", "1750-1799", "1800-1849", "1850-1899", "1900-1949"
+]
+df = df[df['target'].isin(valid_periods)].copy()
+
+# Кодування класів
+le = LabelEncoder()
+df['label'] = le.fit_transform(df['target'])
+num_labels = len(le.classes_)
+print("Класи:", list(le.classes_))
+
+# Стратифіковане розбиття 80/20 (відповідає ~13 883 тестовим зразкам)
+train_df, test_df = train_test_split(
+    df[['bert_text', 'label']],
+    test_size=0.2,
+    random_state=42,
+    stratify=df['label']
+)
+print(f"Train розмір: {len(train_df)}, Test розмір: {len(test_df)}")
+MODEL_NAME = "distilbert-base-cased"
+MAX_LENGTH = 512
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+
+def tokenize_function(examples):
+    return tokenizer(
+        examples["bert_text"],
+        truncation=True,
+        max_length=MAX_LENGTH
+    )
+
+train_dataset = Dataset.from_pandas(train_df.reset_index(drop=True))
+test_dataset = Dataset.from_pandas(test_df.reset_index(drop=True))
+
+train_tokenized = train_dataset.map(tokenize_function, batched=True, remove_columns=["bert_text"])
+test_tokenized = test_dataset.map(tokenize_function, batched=True, remove_columns=["bert_text"])
+
+data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+id2label = {i: label for i, label in enumerate(le.classes_)}
+label2id = {label: i for i, label in enumerate(le.classes_)}
+
+model = AutoModelForSequenceClassification.from_pretrained(
+    MODEL_NAME,
+    num_labels=num_labels,
+    id2label=id2label,
+    label2id=label2id
+)
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    predictions = np.argmax(logits, axis=-1)
+    acc = accuracy_score(labels, predictions)
+    return {"accuracy": acc}
+
+training_args = TrainingArguments(
+    output_dir="./results_distilbert",
+    eval_strategy="epoch",
+    save_strategy="epoch",
+    learning_rate=3e-5,
+    per_device_train_batch_size=32,
+    per_device_eval_batch_size=64,
+    num_train_epochs=3,
+    weight_decay=0.01,
+    fp16=torch.cuda.is_available(),
+    load_best_model_at_end=True,
+    metric_for_best_model="accuracy",
+    logging_steps=200,
+    report_to="none"
+)
+
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_tokenized,
+    eval_dataset=test_tokenized,
+    data_collator=data_collator,
+    compute_metrics=compute_metrics
+)
+
+trainer.train()# Отримання прогнозів на тестовій вибірці
+predictions_output = trainer.predict(test_tokenized)
+y_pred = np.argmax(predictions_output.predictions, axis=-1)
+y_true = test_df['label'].values
+
+acc = accuracy_score(y_true, y_pred)
+print(f"\nЗагальна точність DistilBERT (Accuracy): {acc:.4f}\n")
+print("Детальний звіт (Precision, Recall, F1-score):")
+print(classification_report(y_true, y_pred, target_names=le.classes_))
+
+# Збереження артефактів моделі
+SAVE_DIR = "./distilbert_textage"
+model.save_pretrained(SAVE_DIR)
+tokenizer.save_pretrained(SAVE_DIR)
+joblib.dump(le, os.path.join(SAVE_DIR, "label_encoder_bert.pkl"))
+
+# Архівація для завантаження на локальний ПК
+shutil.make_archive("distilbert_textage", "zip", SAVE_DIR)
+print("Архів distilbert_textage.zip готовий до завантаження.")
+
+# Автоматичне скачування файлу в браузері Colab
+from google.colab import files
+files.download("distilbert_textage.zip")

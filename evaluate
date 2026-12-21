@@ -1,0 +1,60 @@
+import pandas as pd
+import joblib
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from data_loader import load_and_clean_data
+from preprocessing import preprocess_dataset
+from dataset_builder import split_dataset
+import os
+
+def evaluate_model(y_test, y_pred):
+    print(f"\nЗагальна точність (Accuracy): {accuracy_score(y_test, y_pred):.4f}")
+    print("\nДетальний звіт (Precision, Recall, F1-score):")
+    print(classification_report(y_test, y_pred, zero_division=0))
+
+def plot_and_save_confusion_matrix(y_test, y_pred, output_filename: str = 'confusion_matrix.png'):
+    classes = sorted(list(set(y_test)))
+    cm = confusion_matrix(y_test, y_pred, labels=classes)
+    
+    plt.figure(figsize=(14, 10))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
+                xticklabels=classes, yticklabels=classes)
+    
+    plt.title('Матриця помилок', fontsize=16)
+    plt.xlabel('Прогнозований період', fontsize=12)
+    plt.ylabel('Справжній період', fontsize=12)
+    plt.xticks(rotation=45, ha='right')
+    plt.tight_layout()
+    plt.savefig(output_filename, dpi=300)
+    print(f"\nМатрицю помилок збережено у файл: {output_filename}")
+    plt.close()
+
+if __name__ == "__main__":
+    model_path = 'model_mlp.pkl'
+    dataset_path = "textage_large.csv"
+    
+    if not os.path.exists(model_path):
+        print(f"Файл моделі {model_path} не знайдено.")
+    else:
+        print(f"Завантаження моделі з {model_path}...")
+        pipeline = joblib.load(model_path)
+        
+        df = load_and_clean_data(dataset_path)
+        if df is not None:
+            df_processed = preprocess_dataset(df)
+            _, _, test_df = split_dataset(df_processed)
+            
+            X_test = test_df['clean_text']
+            y_test = test_df['period_label']
+            
+            print("Виконання прогнозування на тестовій вибірці...")
+            y_pred = pipeline.predict(X_test)
+            
+            # Якщо це нейромережа, розшифровуємо числа назад у текстові мітки
+            if 'mlp' in model_path:
+                le = joblib.load('label_encoder_mlp.pkl')
+                y_pred = le.inverse_transform(y_pred)
+            
+            evaluate_model(y_test, y_pred)
+            plot_and_save_confusion_matrix(y_test, y_pred, 'confusion_matrix_mlp.png')
